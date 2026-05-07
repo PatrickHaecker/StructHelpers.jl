@@ -1,7 +1,9 @@
 module StructHelpers
 
 export @batteries
+export @battery
 export @enumbatteries
+export @enumbattery
 
 import ConstructionBase: getproperties, constructorof, setproperties
 
@@ -131,6 +133,16 @@ end
 
 const BATTERIES_ALLOWED_KW = keys(BATTERIES_DEFAULTS)
 
+# Same shape as `BATTERIES_DEFAULTS`, but with every Bool flipped to `false`
+# and `typesalt` left at `nothing`. Used as the base nametuple for the
+# `@battery` macro, where the user opts in to each desired battery
+# explicitly. Derived programmatically so it stays in sync if
+# `BATTERIES_DEFAULTS` ever gains a new option.
+const BATTERIES_NONE = (;
+    (k => (v isa Bool ? false : v) for (k, v) in pairs(BATTERIES_DEFAULTS))...
+)
+@assert keys(BATTERIES_NONE) == keys(BATTERIES_DEFAULTS)
+
 """
 
     @batteries T [options]
@@ -154,9 +166,46 @@ Supported options and defaults are:
 
 $(doc_batteries_options())
 
-See also [`hash_eq_as`](@ref)
+See also [`@battery`](@ref) for an opt-in variant that derives only the
+listed batteries instead of starting from the defaults, and
+[`hash_eq_as`](@ref).
 """
 macro batteries(T, kw...)
+    def_batteries(__module__, T, kw, BATTERIES_DEFAULTS) |> esc
+end
+
+"""
+
+    @battery T [options]
+
+Like [`@batteries`](@ref) but with every default flipped to `false`: only
+the batteries the user lists explicitly are derived. The bare-flag
+shorthand makes call sites read as a checklist of behaviors to install.
+
+# Example
+```julia
+struct S
+    a
+    b
+end
+
+@battery S kwconstructor       # only define the keyword constructor
+@battery S eq isequal hash     # only structural ==, isequal, hash
+@battery S hash typesalt=0xab  # only define hash, with stable typesalt
+```
+
+Supported options are the same as for [`@batteries`](@ref); only the
+defaults differ (every Bool defaults to `false`, `typesalt` to `nothing`).
+"""
+macro battery(T, kw...)
+    def_batteries(__module__, T, kw, BATTERIES_NONE) |> esc
+end
+
+# Shared codegen for `@batteries` / `@battery`. The two macros differ only
+# in `base`: `BATTERIES_DEFAULTS` (most batteries on) vs `BATTERIES_NONE`
+# (everything off). The same validation and emission logic is used in both
+# cases.
+function def_batteries(__module__, T, kw, base)
     nt = parse_all_macro_kw(kw)
     for (pname, val) in pairs(nt)
         if !(pname in propertynames(BATTERIES_DEFAULTS))
@@ -180,7 +229,7 @@ macro batteries(T, kw...)
             """)
         end
     end
-    nt = merge(BATTERIES_DEFAULTS, nt)
+    nt = merge(base, nt)
     ret = quote end
 
     push!(ret.args, :(import StructHelpers as $SH))
@@ -240,7 +289,7 @@ macro batteries(T, kw...)
         push!(ret.args, def)
     end
     push!(ret.args, def_has_batteries(T))
-    return esc(ret)
+    return ret
 end
 
 function def_has_batteries(T)
@@ -431,6 +480,15 @@ end
 
 const ENUM_BATTERIES_ALLOWED_KW = keys(ENUM_BATTERIES_DEFAULTS)
 
+# Same shape as `ENUM_BATTERIES_DEFAULTS`, but with every Bool flipped to
+# `false` and `typesalt` left at `nothing`. Used as the base nametuple for
+# the `@enumbattery` macro. Derived programmatically so it stays in sync
+# if `ENUM_BATTERIES_DEFAULTS` ever gains a new option.
+const ENUM_BATTERIES_NONE = (;
+    (k => (v isa Bool ? false : v) for (k, v) in pairs(ENUM_BATTERIES_DEFAULTS))...
+)
+@assert keys(ENUM_BATTERIES_NONE) == keys(ENUM_BATTERIES_DEFAULTS)
+
 """
 
     @enumbatteries T [options]
@@ -449,8 +507,40 @@ Automatically derive several methods for Enum type `T`.
 Supported options and defaults are:
 
 $(doc_enum_batteries_options())
+
+See also [`@enumbattery`](@ref) for an opt-in variant that derives only
+the listed batteries instead of starting from the defaults.
 """
 macro enumbatteries(T, kw...)
+    def_enumbatteries(__module__, T, kw, ENUM_BATTERIES_DEFAULTS) |> esc
+end
+
+"""
+
+    @enumbattery T [options]
+
+Like [`@enumbatteries`](@ref) but with every default flipped to `false`:
+only the batteries the user lists explicitly are derived. The
+`enum_from_string` / `enum_from_symbol` / `string_from_enum` /
+`symbol_from_enum` methods are always defined (they have no opt-out in
+`@enumbatteries` either).
+
+# Example
+```julia
+@enum Color Red Blue Yellow
+@enumbattery Color symbol_conversion          # only the symbol-conversion batteries
+@enumbattery Color hash typesalt=0xab         # only stable hash
+```
+"""
+macro enumbattery(T, kw...)
+    def_enumbatteries(__module__, T, kw, ENUM_BATTERIES_NONE) |> esc
+end
+
+# Shared codegen for `@enumbatteries` / `@enumbattery`. The two macros
+# differ only in `base`: `ENUM_BATTERIES_DEFAULTS` (most batteries on) vs
+# `ENUM_BATTERIES_NONE` (everything off, except the always-on
+# `enum_from_*` / `*_from_enum` methods).
+function def_enumbatteries(__module__, T, kw, base)
     nt = parse_all_macro_kw(kw)
     for (pname, val) in pairs(nt)
         if !(pname in propertynames(ENUM_BATTERIES_DEFAULTS))
@@ -474,7 +564,10 @@ macro enumbatteries(T, kw...)
             """)
         end
     end
-    nt = merge(ENUM_BATTERIES_DEFAULTS, (; hash = haskey(nt, :typesalt)), nt)
+    # `typesalt` only makes sense with `hash=true`. If the user passed
+    # `typesalt` without `hash`, infer `hash=true` so the salt isn't
+    # silently ignored. Explicit `hash=false typesalt=...` still wins.
+    nt = merge(base, (; hash = haskey(nt, :typesalt) || base.hash), nt)
     TT = Base.eval(__module__, T)::Type
     ret = quote end
 
@@ -510,7 +603,7 @@ macro enumbatteries(T, kw...)
         push!(ret.args, def)
     end
     push!(ret.args, def_has_batteries(T))
-    return esc(ret)
+    return ret
 end
 
 end #module
