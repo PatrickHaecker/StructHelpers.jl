@@ -64,9 +64,247 @@ end
     nt = Tuple(getproperties(o))
     Base.hash(nt, h)
 end
+"""
+    kwshow(io::IO, o)
+
+Show `o` as `T(f1 = v1, f2 = v2, ...)`, listing every field as a keyword
+argument. The output is recreatable via the keyword constructor (see
+[`@batteries`](@ref) with `kwconstructor=true`).
+
+For a representation that picks the shortest constructor call and omits
+default values, see [`showrepr`](@ref).
+"""
 function kwshow(io::IO, o)
     print(io, typeof(o))
     show(io, getproperties(o))
+end
+
+"""
+    showrepr(io::IO, o)
+
+Show `o` using a heuristically short string representation that recreates `o`,
+chosen among the constructors of `typeof(o)`. Equality with a candidate
+reconstruction is checked via [`repr_eq`](@ref).
+
+Trailing fields whose values match a default — be it from a positional default
+(`T(a, b=2) = ...`) or a keyword constructor (e.g. via `Base.@kwdef`) — are
+omitted. The result is not guaranteed to be globally shortest; see
+[`constructor_repr`](@ref) for the search strategy.
+"""
+function showrepr(io::IO, o)
+    print(io, constructor_repr(o))
+end
+
+"""
+    repr_eq(a, b)::Bool
+
+Test whether `a` and `b` are equal in a sense suitable for checking that a
+candidate constructor call recreates an object faithfully enough for
+`show`/`repr` round-tripping.
+
+Returns `true` iff `a == b` (resolving to `true`) **or** `isequal(a, b)`.
+
+Both predicates are used because each one alone would reject legitimate
+reconstructions:
+
+* `==` returns `false` for `NaN == NaN`, while `isequal(NaN, NaN)` is `true`.
+  Without the `isequal` fallback, a struct containing `NaN` could never be
+  recognized as recreated.
+* `isequal(0.0, -0.0)` is `false`, but `0.0 == -0.0` is `true`. A constructor
+  that normalizes `-0.0` to `0.0`, or a type with a custom `==` (e.g. via
+  [`@batteries`](@ref) or [`hash_eq_as`](@ref)), would be rejected if only
+  `isequal` were used.
+
+`==` may also return non-`Bool` values (e.g. `missing`, or three-valued
+logic from user-defined types). The `=== true` guard rejects those cleanly,
+so they fall through to `isequal` instead of throwing in a boolean context.
+"""
+@inline repr_eq(a, b) = (a == b) === true || isequal(a, b)
+
+# Internal helper: return a value that prints shorter than `v` and is plausibly
+# equivalent under typical constructors, or `nothing` if no such substitution
+# is known. Each candidate is verified per-field by `constructor_repr` before
+# being accepted, so methods here can be liberal — false positives are caught
+# at the call site.
+#
+#   * `Unsigned`: `0x000000000000002a` → `42` via `signed(widen(v))`.
+#   * `AbstractFloat`: whole-valued, finite, non-`-0.0` floats render as
+#     `2.0` (or `2.0f0`); `Integer(v)` drops the suffix.
+#   * `Rational`: `2//1` → `2`.
+#   * `Complex`: `2 + 0im` → `2`.
+shorter_alt(v) = nothing
+shorter_alt(v::Unsigned) = signed(widen(v))
+function shorter_alt(v::AbstractFloat)
+    (isfinite(v) && v == trunc(v) && !(iszero(v) && signbit(v))) || return nothing
+    try
+        return Integer(v)
+    catch
+        return nothing
+    end
+end
+shorter_alt(v::Rational) = isone(denominator(v)) ? numerator(v) : nothing
+shorter_alt(v::Complex) = iszero(imag(v)) ? real(v) : nothing
+
+# Internal helper: replace `coll[key]` with `shorter_alt(coll[key])` if doing
+# so produces a strictly shorter `repr` AND `trycall()` still returns true
+# afterwards. Otherwise leave `coll` unchanged. Works on both `Vector` and
+# `Dict` (any container supporting `getindex`/`setindex!`).
+function try_shorten!(coll, key, trycall)
+    old = coll[key]
+    alt = shorter_alt(old)
+    alt === nothing && return
+    length(repr(alt)) < length(repr(old)) || return
+    coll[key] = alt
+    trycall() || (coll[key] = old)
+    return
+end
+
+"""
+    constructor_repr(o)::String
+
+Return a short string of the form `T(...)` that, when parsed and evaluated,
+recreates `o` (according to [`repr_eq`](@ref)).
+
+All constructors of `T = typeof(o)` are considered — positional, keyword,
+and mixed — and trailing fields whose values match a default are omitted.
+If no constructor recreates `o`, falls back to a non-executable
+`T(field = value, ...)` rendering.
+
+The result is heuristic and not guaranteed to be the globally shortest valid
+representation: for each constructor a single greedy pass eliminates kwargs
+whose defaults match, then a greedy pass substitutes shorter literal forms
+for individual fields (e.g. unsigned hex → decimal, whole-valued floats →
+integers, `2//1` → `2`, `2 + 0im` → `2`). The shortest candidate produced
+this way is returned.
+"""
+function constructor_repr(o)
+    T = typeof(o)
+    fnames = fieldnames(T)
+    nf = length(fnames)
+
+    # Each entry is a candidate string that, when parsed and evaluated, would
+    # reconstruct `o` (according to `repr_eq`). At the end we pick the
+    # shortest one.
+    candidates = String[]
+    seen_strings = Set{String}()
+
+    # ---- Probe every constructor uniformly -----------------------------
+    #
+    # For each method `m` of `T` we try a call of the shape
+    #
+    #     T(o.f1, ..., o.fnp; k1 = o.k1, ..., kn = o.kn)
+    #
+    # where `np = m.nargs - 1` is the positional arity of `m` and `k1..kn`
+    # are the kwargs declared by `m` that happen to share a name with a
+    # field of `T`. Then we greedily drop each such kwarg whose default
+    # already matches `o`'s value, leaving the shortest call that still
+    # recreates `o` according to `repr_eq`.
+    #
+    # This handles positional-only, keyword-only, and hybrid constructors
+    # uniformly:
+    #
+    #   * Positional defaults like `T(a, b=2) = T(a, b)` show up as
+    #     separate methods with smaller `np`, so the method-iteration
+    #     enumerates them naturally.
+    #   * `Base.@kwdef` synthesizes both a positional inner constructor
+    #     and a keyword outer constructor; both contribute candidates and
+    #     we keep the shortest.
+    #   * Hybrid `T(a, b; c=1)` is rendered as `T(a, b)` when `c == 1`
+    #     and `T(a, b, c = ...)` otherwise.
+    for m in methods(T)
+        # Skip vararg methods (`T(args...)`): we don't know how many of
+        # `o`'s fields to splat to recreate it.
+        m.isva && continue
+        # `m.nargs` counts the function itself (the `Type{T}` slot) plus
+        # positional arguments, hence the `- 1`.
+        np = m.nargs - 1
+        np > nf && continue
+        # Only kwargs that map to a field can be filled from `o`; others
+        # are left at their default. Note: `Base.kwarg_decl` is internal
+        # (not part of Julia's public API), but it is the only known way
+        # to introspect kwargs of a method.
+        kws = Base.kwarg_decl(m)
+        relevant_kws = kws ∩ fnames
+
+        # `keep_kws` is only ever rebound (never mutated in place), so it
+        # can safely alias `relevant_kws` initially.
+        keep_kws = relevant_kws
+
+        # Positional prefix as a mutable vector — the literal-shortening
+        # pass below writes substituted values back into it.
+        pos_vals = Any[getfield(o, i) for i in 1:np]
+
+        # Try `T(pos_vals...; kws...)` and report whether it recreates `o`.
+        # `T(...)` may legitimately throw (wrong types, custom constructor
+        # invariants, …); such a candidate is simply dropped.
+        recreates(kws) = try
+            repr_eq(T(pos_vals...; (k => getfield(o, k) for k in kws)...), o)
+        catch
+            false
+        end
+
+        # Initial probe: full positional prefix + all relevant kwargs.
+        recreates(keep_kws) || continue
+
+        # Greedy elimination: drop each kwarg whose default already matches.
+        # Independent per kwarg, so a single forward pass suffices.
+        for k in relevant_kws
+            trial = filter(!isequal(k), keep_kws)
+            recreates(trial) && (keep_kws = trial)
+        end
+
+        # Greedy literal-shortening substitution: try to render each field
+        # value with a shorter literal (see `shorter_alt`) when the
+        # constructor still accepts it. Each substitution is verified
+        # per-field via `T(...)`: a candidate is accepted only when it
+        # still recreates `o` AND when `repr(alt)` is actually shorter.
+        kw_vals = Dict{Symbol,Any}(k => getfield(o, k) for k in keep_kws)
+        trycall() = try
+            repr_eq(T(pos_vals...; (k => kw_vals[k] for k in keep_kws)...), o)
+        catch
+            false
+        end
+        for i in 1:np;     try_shorten!(pos_vals, i, trycall); end
+        for k in keep_kws; try_shorten!(kw_vals,  k, trycall); end
+
+        # Format the call as `T(pos...; kws...)` into a string.
+        buf = IOBuffer()
+        print(buf, T, "(")
+        sep = false
+        for i in 1:np
+            sep && print(buf, ", "); sep = true
+            show(buf, pos_vals[i])
+        end
+        for k in keep_kws
+            sep && print(buf, ", "); sep = true
+            print(buf, k, " = ")
+            show(buf, kw_vals[k])
+        end
+        print(buf, ")")
+        # Deduplicate identical printed forms produced by different methods
+        # (e.g. the positional and keyword constructors synthesized by
+        # `Base.@kwdef` for a fully-default object).
+        s = String(take!(buf))
+        if s ∉ seen_strings
+            push!(seen_strings, s)
+            push!(candidates, s)
+        end
+    end
+
+    # ---- Fallback ------------------------------------------------------
+    #
+    # No constructor we tried recreated `o`. This can happen e.g. when the
+    # only available constructor mutates state, depends on global context,
+    # or rejects the exact field values we hold. Fall back to a
+    # named-tuple-style rendering, which is informative even though it
+    # isn't directly executable.
+    if isempty(candidates)
+        buf = IOBuffer()
+        print(buf, T)
+        show(buf, getproperties(o))
+        return String(take!(buf))
+    end
+    return candidates[argmin(map(length, candidates))]
 end
 
 function def_getproperties(T, propertynames)
@@ -95,6 +333,7 @@ const BATTERIES_DEFAULTS = (
     kwconstructor = false,
     selfconstructor = true,
     kwshow        = false,
+    showrepr      = false,
     getproperties = true ,
     constructorof = true ,
     typesalt      = nothing,
@@ -106,8 +345,9 @@ const BATTERIES_DOCSTRINGS = (
     isequal       = "Define `Base.isequal` structurally.",
     hash          = "Define `Base.hash` structurally.",
     kwconstructor = "Add a keyword constructor.",
-    selfconstructor = "Add a constructor of the for `T(self::T) = self`",
-    kwshow        = "Overload `Base.show` such that the names of each field are printed.",
+    selfconstructor = "Add a constructor of the form `T(self::T) = self`",
+    kwshow        = "Overload `Base.show` to print every field as a keyword argument: `T(f1 = v1, f2 = v2, ...)`.",
+    showrepr      = "Overload `Base.show` to print a heuristically short constructor call that recreates the object, omitting default values. Mutually exclusive with `kwshow`.",
     getproperties = "Overload `ConstructionBase.getproperties`.",
     constructorof = "Overload `ConstructionBase.constructorof`.",
     typesalt      = "Only used if `hash=true`. In this case the `hash` will be purely computed from `typesalt` and `hash_eq_as(obj)`. The type `T` will not be used otherwise. This makes the hash more likely to stay constant, when executing on a different machine or julia version",
@@ -264,8 +504,15 @@ function def_batteries(__module__, T, kw, base)
         )
         push!(ret.args, def)
     end
+    if nt.kwshow && nt.showrepr
+        error("`kwshow` and `showrepr` are mutually exclusive; please pick at most one.")
+    end
     if nt.kwshow
         def = :(Base.show(io::IO, o::$T) = $(kwshow)(io, o))
+        push!(ret.args, def)
+    end
+    if nt.showrepr
+        def = :(Base.show(io::IO, o::$T) = $(showrepr)(io, o))
         push!(ret.args, def)
     end
     if nt.getproperties
